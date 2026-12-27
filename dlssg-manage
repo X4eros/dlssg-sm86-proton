@@ -1,0 +1,605 @@
+#!/usr/bin/env python3
+"""Symlink or unlink dlssg_for_sm86 files into an installed Steam game.
+
+Usage:
+  dlssg-manage [link] [--copy-ini] [path]
+  dlssg-manage unlink [--all] [path]
+  dlssg-manage status|list [--prune]
+  dlssg-manage prune
+  dlssg-manage doctor|check
+  dlssg-manage edit
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+HOME = os.path.expanduser("~")
+DATA_DIR = os.path.join(
+    os.environ.get("XDG_DATA_HOME", os.path.join(HOME, ".local/share")),
+    "dlssg-sm86-proton",
+)
+LINKED_DB = os.path.join(DATA_DIR, "linked.json")
+ITEMS = ["dbghelp.dll", "dlssg_sm86.ini", "dlssg_sm86"]
+
+STEAM_ROOTS = [
+    os.path.join(HOME, ".steam/steam"),
+    os.path.join(HOME, ".local/share/Steam"),
+    os.path.join(HOME, ".steam/debian-installation"),
+    os.path.join(HOME, ".var/app/com.valvesoftware.Steam/.local/share/Steam"),
+]
+
+SKIP_EXE_PATTERNS = (
+    "crashreport",
+    "ueprereq",
+    "redist",
+    "vcredist",
+    "dxsetup",
+    "dotnet",
+    "easyanticheat",
+    "battleye",
+    "unins",
+    "setup",
+)
+
+
+USE_COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+
+def _c(code, text):
+    return f"\033[{code}m{text}\033[0m" if USE_COLOR else text
+
+
+def bold(text):
+    return _c("1", text)
+
+
+def dim(text):
+    return _c("2", text)
+
+
+def green(text):
+    return _c("32", text)
+
+
+def yellow(text):
+    return _c("33", text)
+
+
+def cyan(text):
+    return _c("36", text)
+
+
+def red(text):
+    return _c("31", text)
+
+
+def header(title):
+    print(f"\n{bold(cyan(title))}")
+    print(dim("─" * len(title)))
+
+
+def die(msg):
+    print(f"{red('error:')} {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def steam_root():
+    for r in STEAM_ROOTS:
+        if os.path.isfile(os.path.join(r, "config/config.vdf")):
+            return os.path.realpath(r)
+    return None
+
+
+def steam_libraries(root):
+    libs = [root]
+    vdf = os.path.join(root, "steamapps/libraryfolders.vdf")
+    try:
+        with open(vdf, encoding="utf-8", errors="replace") as f:
+            text = f.read()
+        for m in re.finditer(r'"path"\s+"([^"]+)"', text):
+            p = m.group(1).replace("\\\\", "\\")
+            if os.path.isdir(p) and p not in libs:
+                libs.append(p)
+    except OSError:
+        pass
+    return libs
+
+
+def has_dlssg(gamedir):
+    for _, _, files in os.walk(gamedir):
+        if any(f.lower() == "nvngx_dlssg.dll" for f in files):
+            return True
+    return False
+
+
+def list_games(libs):
+    games = []
+    seen = set()
+    for lib in libs:
+        sa = os.path.join(lib, "steamapps")
+        if not os.path.isdir(sa):
+            continue
+        for fname in sorted(os.listdir(sa)):
+            m = re.match(r"appmanifest_(\d+)\.acf$", fname)
+            if not m:
+                continue
+            appid = int(m.group(1))
+            if appid in seen:
+                continue
+            try:
+                with open(os.path.join(sa, fname), encoding="utf-8", errors="replace") as f:
+                    s = f.read()
+            except OSError:
+                continue
+            name_m = re.search(r'"name"\s+"([^"]*)"', s)
+            inst_m = re.search(r'"installdir"\s+"([^"]*)"', s)
+            if not inst_m:
+                continue
+            name = name_m.group(1) if name_m else str(appid)
+            gamedir = os.path.join(sa, "common", inst_m.group(1))
+            if os.path.isdir(gamedir) and has_dlssg(gamedir):
+                seen.add(appid)
+                games.append((appid, name, gamedir))
+    games.sort(key=lambda g: g[1].lower())
+    return games
+
+
+def prompt_custom_game():
+    raw = input("\nEnter game directory or executable path: ").strip()
+    if not raw:
+        die("Cancelled.")
+    custom = os.path.expanduser(raw)
+    if os.path.isfile(custom):
+        return None, os.path.basename(custom), os.path.dirname(custom)
+    if os.path.isdir(custom):
+        return None, os.path.basename(os.path.normpath(custom)), custom
+    die(f"Path does not exist: {custom}")
+
+
+def pick_game(games):
+    linked_dirs = [os.path.realpath(e.get("dir", "")) for e in load_linked() if e.get("dir")]
+
+    def is_game_linked(gamedir):
+        real_game = os.path.realpath(gamedir)
+        return any(d == real_game or d.startswith(real_game + os.sep) for d in linked_dirs)
+
+    manual_entry = ("manual", "Manual / Custom game path", "")
+    if shutil.which("fzf"):
+        lines = [f"{manual_entry[0]}\t{manual_entry[1]}\t{manual_entry[2]}"]
+        for appid, name, gamedir in games:
+            label = f"{name} [linked]" if is_game_linked(gamedir) else name
+            lines.append(f"{appid}\t{label}\t{gamedir}")
+        proc = subprocess.run(
+            ["fzf", "--prompt=Select Steam game > ", "--delimiter=\t", "--with-nth=1,2"],
+            input="\n".join(lines),
+            text=True,
+            stdout=subprocess.PIPE,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            die("No game selected.")
+        appid_str, name, gamedir = proc.stdout.rstrip("\r\n").split("\t", 2)
+        if appid_str == "manual":
+            return prompt_custom_game()
+        return int(appid_str), name.removesuffix(" [linked]"), gamedir
+
+    header("Installed Steam games")
+    print(f"  {cyan('0')}) Manual / custom game path")
+    for i, (appid, name, gamedir) in enumerate(games, 1):
+        badge = f" {green('[linked]')}" if is_game_linked(gamedir) else ""
+        print(f"  {cyan(f'{i:3d}')}) {name} {dim(f'({appid})')}{badge}")
+    raw = input(f"\n{bold('Select game number:')} ").strip()
+    if not raw.isdigit() or not (0 <= int(raw) <= len(games)):
+        die("Invalid selection.")
+    if int(raw) == 0:
+        return prompt_custom_game()
+    return games[int(raw) - 1]
+
+
+def find_exes(gamedir):
+    hits = []
+    game_name = os.path.basename(os.path.normpath(gamedir)).lower()
+    for base, _, files in os.walk(gamedir):
+        for f in files:
+            if not f.lower().endswith(".exe"):
+                continue
+            low = f.lower()
+            if any(pat in low for pat in SKIP_EXE_PATTERNS):
+                continue
+            full = os.path.join(base, f)
+            rel_low = os.path.relpath(full, gamedir).lower()
+            score = 0
+            if "shipping" in low:
+                score += 40
+            if "binaries/win64" in rel_low or "binaries\\win64" in rel_low:
+                score += 30
+            elif "win64" in rel_low or "x64" in rel_low:
+                score += 10
+            stem = os.path.splitext(low)[0]
+            if game_name and (game_name in stem or stem in game_name):
+                score += 20
+            try:
+                size_mb = os.path.getsize(full) / (1024 * 1024)
+            except OSError:
+                size_mb = 0
+            score += min(size_mb, 50) * 0.2
+            hits.append((score, full))
+    hits.sort(key=lambda item: (-item[0], item[1].lower()))
+    return [path for _, path in hits]
+
+
+def pick_target_dir(gamedir):
+    exes = find_exes(gamedir)
+    header("Select target directory")
+    print(f"{dim('Game:')} {gamedir}\n")
+    if exes:
+        print(bold("Detected executables:"))
+        for i, path in enumerate(exes, 1):
+            rel = os.path.relpath(path, gamedir)
+            try:
+                size_mb = os.path.getsize(path) / (1024 * 1024)
+                size_str = f"{size_mb:.1f} MB"
+            except OSError:
+                size_str = "?"
+            print(f"  {cyan(f'{i:3d}')}) {rel} {dim(f'({size_str})')}")
+    else:
+        print(yellow("No candidate .exe files found automatically."))
+
+    raw = input(f"\n{bold('Select executable number, or paste a custom directory/exe path:')} ").strip()
+    if not raw:
+        die("Cancelled.")
+    if raw.isdigit() and 1 <= int(raw) <= len(exes):
+        return os.path.dirname(exes[int(raw) - 1])
+
+    custom = os.path.expanduser(raw)
+    if os.path.isfile(custom):
+        return os.path.dirname(custom)
+    if os.path.isdir(custom):
+        return custom
+    die(f"Path does not exist: {custom}")
+
+
+def confirm(prompt):
+    ans = input(f"{prompt} [y/N]: ").strip().lower()
+    return ans in ("y", "yes")
+
+
+def load_linked():
+    try:
+        with open(LINKED_DB, encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, list):
+            return data
+    except (OSError, ValueError):
+        pass
+    return []
+
+
+def save_linked(entries):
+    os.makedirs(DATA_DIR, exist_ok=True)
+    with open(LINKED_DB, "w", encoding="utf-8") as f:
+        json.dump(entries, f, indent=2)
+
+
+def record_linked(name, target_dir):
+    real = os.path.realpath(target_dir)
+    entries = [e for e in load_linked() if os.path.realpath(e.get("dir", "")) != real]
+    entries.append({"name": name, "dir": target_dir})
+    save_linked(entries)
+
+
+def forget_linked(target_dir):
+    real = os.path.realpath(target_dir)
+    entries = [e for e in load_linked() if os.path.realpath(e.get("dir", "")) != real]
+    save_linked(entries)
+
+
+def pick_linked_game(entries):
+    if shutil.which("fzf"):
+        lines = [f"browse\tBrowse Steam games / custom path\t"]
+        for i, e in enumerate(entries):
+            lines.append(f"{i}\t{e.get('name', 'Unknown')}\t{e.get('dir', '')}")
+        proc = subprocess.run(
+            ["fzf", "--prompt=Select linked game > ", "--delimiter=\t", "--with-nth=2,3"],
+            input="\n".join(lines),
+            text=True,
+            stdout=subprocess.PIPE,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            die("No game selected.")
+        key, name, target_dir = proc.stdout.rstrip("\r\n").split("\t", 2)
+        if key == "browse":
+            return None, None
+        return name, target_dir
+
+    header("Linked games")
+    print(f"  {cyan('0')}) Browse Steam games / custom path")
+    for i, e in enumerate(entries, 1):
+        print(f"  {cyan(f'{i:3d}')}) {e.get('name', 'Unknown')} {dim(e.get('dir', ''))}")
+    raw = input(f"\n{bold('Select game number:')} ").strip()
+    if not raw.isdigit() or not (0 <= int(raw) <= len(entries)):
+        die("Invalid selection.")
+    if int(raw) == 0:
+        return None, None
+    chosen = entries[int(raw) - 1]
+    return chosen.get("name", "Unknown"), chosen.get("dir", "")
+
+
+def do_link(target_dir, name, copy_ini=False):
+    for item in ITEMS:
+        src = os.path.join(DATA_DIR, item)
+        if not os.path.exists(src):
+            die(f"Missing source item: {src}")
+
+    header("Link summary")
+    print(f"{dim('Target:')} {target_dir}\n")
+    for item in ITEMS:
+        mode = "copy" if (copy_ini and item == "dlssg_sm86.ini") else "link"
+        print(f"  {cyan('→')} {item} {dim(f'({mode}) -> {os.path.join(DATA_DIR, item)}')}")
+
+    if not confirm("\nProceed?"):
+        print(yellow("Cancelled."))
+        return
+
+    print()
+    for item in ITEMS:
+        src = os.path.join(DATA_DIR, item)
+        dst = os.path.join(target_dir, item)
+        if copy_ini and item == "dlssg_sm86.ini":
+            if os.path.exists(dst) and not os.path.islink(dst):
+                print(f"  {yellow('!')} skipped (file already exists): {dst}")
+                continue
+            if os.path.islink(dst):
+                os.unlink(dst)
+            shutil.copy2(src, dst)
+            print(f"  {green('✓')} copied: {dst}")
+            continue
+        if os.path.islink(dst):
+            if os.path.realpath(dst) == os.path.realpath(src):
+                print(f"  {dim('=')} {dim(f'already linked: {dst}')}")
+                continue
+            os.unlink(dst)
+        elif os.path.exists(dst):
+            print(f"  {yellow('!')} skipped (non-symlink already exists): {dst}")
+            continue
+        os.symlink(src, dst)
+        print(f"  {green('✓')} linked: {dst}")
+    record_linked(name, target_dir)
+
+
+def do_unlink(target_dir):
+    to_remove = []
+    for item in ITEMS:
+        dst = os.path.join(target_dir, item)
+        if os.path.islink(dst):
+            target = os.path.realpath(dst)
+            if target.startswith(os.path.realpath(DATA_DIR) + os.sep):
+                to_remove.append(dst)
+
+    if not to_remove:
+        print(f"\n{yellow('No dlssg-sm86-proton symlinks found in')} {target_dir}")
+        forget_linked(target_dir)
+        return
+
+    header("Unlink summary")
+    print(f"{dim('Target:')} {target_dir}\n")
+    for dst in to_remove:
+        print(f"  {red('−')} {os.path.basename(dst)}")
+
+    if not confirm("\nProceed?"):
+        print(yellow("Cancelled."))
+        return
+
+    print()
+    for dst in to_remove:
+        os.unlink(dst)
+        print(f"  {green('✓')} removed: {dst}")
+    forget_linked(target_dir)
+
+
+def do_status(prune=False):
+    entries = load_linked()
+    header("Linked games status")
+    if not entries:
+        print(dim("No tracked linked games."))
+        return
+    data_real = os.path.realpath(DATA_DIR) + os.sep
+    kept = []
+    pruned = 0
+    for e in entries:
+        name = e.get("name", "Unknown")
+        target_dir = e.get("dir", "")
+        linked_count = 0
+        for item in ITEMS:
+            dst = os.path.join(target_dir, item)
+            if os.path.islink(dst) and os.path.realpath(dst).startswith(data_real):
+                linked_count += 1
+        if linked_count == len(ITEMS):
+            badge = green("✓ ok")
+            kept.append(e)
+        elif linked_count > 0:
+            badge = yellow(f"! partial ({linked_count}/{len(ITEMS)})")
+            kept.append(e)
+        else:
+            badge = red("✗ missing")
+            if prune:
+                pruned += 1
+            else:
+                kept.append(e)
+        print(f"  {badge}  {bold(name)} {dim(target_dir)}")
+    if prune and pruned:
+        save_linked(kept)
+        print(f"\n{green('✓')} pruned {pruned} missing entr{'y' if pruned == 1 else 'ies'}.")
+
+
+def do_doctor():
+    header("dlssg-sm86-proton doctor")
+    ok = True
+    for fname in ("nvcuda.dll", "nvapi64.dll", "dbghelp.dll", "dlssg_sm86.ini", "dlssg_sm86"):
+        p = os.path.join(DATA_DIR, fname)
+        if os.path.exists(p):
+            print(f"  {green('✓')} {fname} {dim(p)}")
+        else:
+            print(f"  {red('✗')} missing: {p}")
+            ok = False
+
+    dlssg_bin = shutil.which("dlssg")
+    if dlssg_bin:
+        print(f"  {green('✓')} dlssg on PATH {dim(dlssg_bin)}")
+    else:
+        print(f"  {red('✗')} dlssg not found on PATH")
+        ok = False
+
+    if shutil.which("nvidia-smi"):
+        proc = subprocess.run(
+            ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+        cc = proc.stdout.strip().splitlines()[0].strip() if proc.stdout.strip() else "unknown"
+        print(f"  {green('✓')} GPU compute capability: {cc}")
+    else:
+        print(f"  {yellow('!')} nvidia-smi not found (defaults to 8.6 / 86)")
+
+    entries = load_linked()
+    data_real = os.path.realpath(DATA_DIR) + os.sep
+    stale = 0
+    for e in entries:
+        target_dir = e.get("dir", "")
+        if not any(
+            os.path.islink(os.path.join(target_dir, item))
+            and os.path.realpath(os.path.join(target_dir, item)).startswith(data_real)
+            for item in ITEMS
+        ):
+            stale += 1
+    if stale:
+        print(f"  {yellow('!')} {stale} stale entr{'y' if stale == 1 else 'ies'} in linked.json (run: dlssg-manage prune)")
+    else:
+        print(f"  {green('✓')} linked.json clean ({len(entries)} tracked)")
+
+    if not ok:
+        sys.exit(1)
+
+
+def do_edit():
+    ini_path = os.path.join(DATA_DIR, "dlssg_sm86.ini")
+    if not os.path.exists(ini_path):
+        die(f"Config file not found: {ini_path}")
+    editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or shutil.which("nano") or shutil.which("vi")
+    if not editor:
+        die("No editor found. Set $VISUAL or $EDITOR.")
+    subprocess.run([editor, ini_path])
+
+
+def resolve_direct_path(raw):
+    custom = os.path.expanduser(raw)
+    if os.path.isfile(custom):
+        return os.path.basename(custom), os.path.dirname(custom)
+    if os.path.isdir(custom):
+        return os.path.basename(os.path.normpath(custom)), custom
+    die(f"Path does not exist: {custom}")
+
+
+def do_unlink_all():
+    entries = load_linked()
+    if not entries:
+        print(dim("\nNo tracked linked games."))
+        return
+    header("Unlink all tracked games")
+    for e in entries:
+        print(f"  {red('−')} {bold(e.get('name', 'Unknown'))} {dim(e.get('dir', ''))}")
+    if not confirm("\nProceed?"):
+        print(yellow("Cancelled."))
+        return
+    data_real = os.path.realpath(DATA_DIR) + os.sep
+    print()
+    for e in entries:
+        target_dir = e.get("dir", "")
+        for item in ITEMS:
+            dst = os.path.join(target_dir, item)
+            if os.path.islink(dst) and os.path.realpath(dst).startswith(data_real):
+                os.unlink(dst)
+        print(f"  {green('✓')} unlinked: {e.get('name', 'Unknown')} {dim(target_dir)}")
+    save_linked([])
+
+
+def main():
+    args = sys.argv[1:]
+    if args and args[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return
+
+    copy_ini = False
+    if "--copy-ini" in args:
+        copy_ini = True
+        args.remove("--copy-ini")
+
+    prune = False
+    if "--prune" in args:
+        prune = True
+        args.remove("--prune")
+
+    unlink_all = False
+    if "--all" in args:
+        unlink_all = True
+        args.remove("--all")
+
+    action = args[0] if args else "link"
+    if action in ("status", "list"):
+        do_status(prune=prune)
+        return
+    if action == "prune":
+        do_status(prune=True)
+        return
+    if action in ("doctor", "check"):
+        do_doctor()
+        return
+    if action == "edit":
+        do_edit()
+        return
+    if action not in ("link", "unlink"):
+        print(__doc__.strip())
+        sys.exit(1)
+
+    if action == "unlink" and unlink_all:
+        do_unlink_all()
+        return
+
+    if len(args) > 1:
+        name, target_dir = resolve_direct_path(args[1])
+        if action == "link":
+            do_link(target_dir, name, copy_ini=copy_ini)
+        else:
+            do_unlink(target_dir)
+        return
+
+    if action == "unlink":
+        linked = load_linked()
+        if linked:
+            name, target_dir = pick_linked_game(linked)
+            if target_dir:
+                print(f"Selected: {name}")
+                do_unlink(target_dir)
+                return
+
+    root = steam_root()
+    games = list_games(steam_libraries(root)) if root else []
+    if not games:
+        print("No installed Steam games with nvngx_dlssg.dll found.")
+        _, name, gamedir = prompt_custom_game()
+    else:
+        _, name, gamedir = pick_game(games)
+    print(f"Selected: {name}")
+    target_dir = pick_target_dir(gamedir)
+
+    if action == "link":
+        do_link(target_dir, name, copy_ini=copy_ini)
+    else:
+        do_unlink(target_dir)
+
+
+if __name__ == "__main__":
+    main()

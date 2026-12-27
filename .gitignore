@@ -1,0 +1,11 @@
+# Third-party binaries and local data
+*.dll
+dlssg-sm86-proton/
+dlssg_for_sm86/
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Local agent notes
+AGENTS.md

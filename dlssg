@@ -1,0 +1,155 @@
+#!/bin/sh
+set -eu
+
+DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/dlssg-sm86-proton"
+NVCUDA_SRC="$DATA_DIR/nvcuda.dll"
+NVAPI_SRC="$DATA_DIR/nvapi64.dll"
+
+restore_dll() {
+    dst="$1"
+    bak="$2"
+    if [ -e "$bak" ]; then
+        rm -f "$dst"
+        mv "$bak" "$dst"
+        echo "dlssg: restored $dst"
+    fi
+}
+
+case "${1:-}" in
+    -h|--help)
+        echo "Usage:"
+        echo "  dlssg <command...>        Wrap a Proton launch command (Steam: dlssg %command%)"
+        echo "  dlssg --restore <proton> [prefix]  Restore Proton (and prefix) DLL backups"
+        exit 0
+        ;;
+    --restore)
+        if [ -z "${2:-}" ]; then
+            echo "Usage: dlssg --restore <proton-dir> [prefix-dir]" >&2
+            exit 1
+        fi
+        TARGET="$2"
+        if [ -f "$TARGET" ]; then
+            TARGET=$(dirname -- "$TARGET")
+        fi
+        WINE_LIB="$TARGET/files/lib/wine"
+        if [ ! -d "$WINE_LIB" ]; then
+            echo "dlssg: invalid Proton directory: $TARGET" >&2
+            exit 1
+        fi
+        restore_dll "$WINE_LIB/x86_64-windows/nvcuda.dll" "$WINE_LIB/x86_64-windows/nvcuda.dll.proton-stub"
+        restore_dll "$WINE_LIB/nvapi/x86_64-windows/nvapi64.dll" "$WINE_LIB/nvapi/x86_64-windows/nvapi64.dll.proton-orig"
+        if [ -n "${3:-}" ]; then
+            SYS32="$3/pfx/drive_c/windows/system32"
+            restore_dll "$SYS32/nvapi64.dll" "$SYS32/nvapi64.dll.proton-orig"
+        fi
+        exit 0
+        ;;
+esac
+
+if [ ! -f "$NVCUDA_SRC" ] || [ ! -f "$NVAPI_SRC" ]; then
+    echo "dlssg: missing nvcuda.dll or nvapi64.dll in $DATA_DIR" >&2
+    exit 1
+fi
+
+install_dll() {
+    src="$1"
+    dst="$2"
+    bak="$3"
+    if [ -e "$dst" ] && ! cmp -s "$src" "$dst"; then
+        if [ ! -e "$bak" ]; then
+            mv "$dst" "$bak"
+        else
+            rm -f "$dst"
+        fi
+        cp "$src" "$dst"
+        chmod 0755 "$dst"
+    elif [ ! -e "$dst" ]; then
+        cp "$src" "$dst"
+        chmod 0755 "$dst"
+    fi
+}
+
+restore_dll() {
+    dst="$1"
+    bak="$2"
+    if [ -e "$bak" ]; then
+        rm -f "$dst"
+        mv "$bak" "$dst"
+    fi
+}
+
+# Find Proton directory from Steam's %command% arguments
+PROTON_DIR=""
+for arg in "$@"; do
+    case "$arg" in
+        */proton)
+            d=$(dirname -- "$arg")
+            if [ -d "$d/files/lib/wine" ]; then
+                PROTON_DIR="$d"
+                break
+            fi
+            ;;
+    esac
+done
+
+PROTON_NVCUDA=""
+PROTON_NVCUDA_BAK=""
+PROTON_NVAPI=""
+PROTON_NVAPI_BAK=""
+
+cleanup() {
+    if [ -n "$PROTON_NVCUDA" ]; then
+        restore_dll "$PROTON_NVCUDA" "$PROTON_NVCUDA_BAK"
+    fi
+    if [ -n "$PROTON_NVAPI" ]; then
+        restore_dll "$PROTON_NVAPI" "$PROTON_NVAPI_BAK"
+    fi
+}
+
+if [ -n "$PROTON_DIR" ]; then
+    WINE_LIB="$PROTON_DIR/files/lib/wine"
+    PROTON_NVCUDA="$WINE_LIB/x86_64-windows/nvcuda.dll"
+    PROTON_NVCUDA_BAK="$PROTON_NVCUDA.proton-stub"
+    PROTON_NVAPI="$WINE_LIB/nvapi/x86_64-windows/nvapi64.dll"
+    PROTON_NVAPI_BAK="$PROTON_NVAPI.proton-orig"
+
+    trap cleanup EXIT INT TERM
+    install_dll "$NVCUDA_SRC" "$PROTON_NVCUDA" "$PROTON_NVCUDA_BAK"
+    install_dll "$NVAPI_SRC" "$PROTON_NVAPI" "$PROTON_NVAPI_BAK"
+else
+    echo "dlssg: warning: could not locate Proton directory from arguments" >&2
+fi
+
+if [ -n "${STEAM_COMPAT_DATA_PATH:-}" ]; then
+    SYS32="$STEAM_COMPAT_DATA_PATH/pfx/drive_c/windows/system32"
+    if [ -d "$SYS32" ]; then
+        install_dll "$NVAPI_SRC" "$SYS32/nvapi64.dll" "$SYS32/nvapi64.dll.proton-orig"
+    else
+        echo "dlssg: warning: $SYS32 does not exist yet; skipping prefix nvapi64.dll" >&2
+    fi
+else
+    echo "dlssg: warning: STEAM_COMPAT_DATA_PATH is not set; skipping prefix nvapi64.dll" >&2
+fi
+
+DEFAULT_CC="8.6"
+DEFAULT_SM="86"
+if command -v nvidia-smi >/dev/null 2>&1; then
+    CC=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n 1 | tr -d ' ')
+    if [ "$CC" = "7.5" ]; then
+        DEFAULT_CC="7.5"
+        DEFAULT_SM="75"
+    fi
+fi
+
+export NVCUDA_LITE_CC="${NVCUDA_LITE_CC:-$DEFAULT_CC}"
+export DXVK_NVAPI_CUBIN_RETARGET_SM="${DXVK_NVAPI_CUBIN_RETARGET_SM:-$DEFAULT_SM}"
+
+if [ -n "${WINEDLLOVERRIDES:-}" ]; then
+    export WINEDLLOVERRIDES="${WINEDLLOVERRIDES};dbghelp=n,b"
+else
+    export WINEDLLOVERRIDES="dbghelp=n,b"
+fi
+
+"$@"
+status=$?
+exit "$status"
