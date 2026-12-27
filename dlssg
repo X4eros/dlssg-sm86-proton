@@ -8,10 +8,13 @@ NVAPI_SRC="$DATA_DIR/nvapi64.dll"
 restore_dll() {
     dst="$1"
     bak="$2"
+    quiet="${3:-0}"
     if [ -e "$bak" ]; then
         rm -f "$dst"
         mv "$bak" "$dst"
-        echo "dlssg: restored $dst"
+        if [ "$quiet" -eq 0 ]; then
+            echo "dlssg: restored $dst"
+        fi
     fi
 }
 
@@ -69,15 +72,6 @@ install_dll() {
     fi
 }
 
-restore_dll() {
-    dst="$1"
-    bak="$2"
-    if [ -e "$bak" ]; then
-        rm -f "$dst"
-        mv "$bak" "$dst"
-    fi
-}
-
 # Find Proton directory from Steam's %command% arguments
 PROTON_DIR=""
 for arg in "$@"; do
@@ -96,24 +90,43 @@ PROTON_NVCUDA=""
 PROTON_NVCUDA_BAK=""
 PROTON_NVAPI=""
 PROTON_NVAPI_BAK=""
+PREFIX_NVAPI=""
+PREFIX_NVAPI_BAK=""
+LOCK_FD=""
 
 cleanup() {
+    if [ -n "$PREFIX_NVAPI" ]; then
+        restore_dll "$PREFIX_NVAPI" "$PREFIX_NVAPI_BAK" 1
+    fi
     if [ -n "$PROTON_NVCUDA" ]; then
-        restore_dll "$PROTON_NVCUDA" "$PROTON_NVCUDA_BAK"
+        restore_dll "$PROTON_NVCUDA" "$PROTON_NVCUDA_BAK" 1
     fi
     if [ -n "$PROTON_NVAPI" ]; then
-        restore_dll "$PROTON_NVAPI" "$PROTON_NVAPI_BAK"
+        restore_dll "$PROTON_NVAPI" "$PROTON_NVAPI_BAK" 1
     fi
 }
 
+trap cleanup EXIT INT TERM
+
 if [ -n "$PROTON_DIR" ]; then
+    LOCK_DIR="${XDG_RUNTIME_DIR:-/tmp}"
+    LOCK_KEY=$(printf '%s' "$PROTON_DIR" | cksum | awk '{print $1}')
+    LOCK_FILE="$LOCK_DIR/dlssg-proton-$LOCK_KEY.lock"
+    if command -v flock >/dev/null 2>&1; then
+        exec 9>"$LOCK_FILE"
+        if ! flock -n 9; then
+            echo "dlssg: warning: another instance is using $PROTON_DIR; waiting for lock" >&2
+            flock 9
+        fi
+        LOCK_FD=9
+    fi
+
     WINE_LIB="$PROTON_DIR/files/lib/wine"
     PROTON_NVCUDA="$WINE_LIB/x86_64-windows/nvcuda.dll"
     PROTON_NVCUDA_BAK="$PROTON_NVCUDA.proton-stub"
     PROTON_NVAPI="$WINE_LIB/nvapi/x86_64-windows/nvapi64.dll"
     PROTON_NVAPI_BAK="$PROTON_NVAPI.proton-orig"
 
-    trap cleanup EXIT INT TERM
     install_dll "$NVCUDA_SRC" "$PROTON_NVCUDA" "$PROTON_NVCUDA_BAK"
     install_dll "$NVAPI_SRC" "$PROTON_NVAPI" "$PROTON_NVAPI_BAK"
 else
@@ -123,7 +136,9 @@ fi
 if [ -n "${STEAM_COMPAT_DATA_PATH:-}" ]; then
     SYS32="$STEAM_COMPAT_DATA_PATH/pfx/drive_c/windows/system32"
     if [ -d "$SYS32" ]; then
-        install_dll "$NVAPI_SRC" "$SYS32/nvapi64.dll" "$SYS32/nvapi64.dll.proton-orig"
+        PREFIX_NVAPI="$SYS32/nvapi64.dll"
+        PREFIX_NVAPI_BAK="$PREFIX_NVAPI.proton-orig"
+        install_dll "$NVAPI_SRC" "$PREFIX_NVAPI" "$PREFIX_NVAPI_BAK"
     else
         echo "dlssg: warning: $SYS32 does not exist yet; skipping prefix nvapi64.dll" >&2
     fi
@@ -135,10 +150,22 @@ DEFAULT_CC="8.6"
 DEFAULT_SM="86"
 if command -v nvidia-smi >/dev/null 2>&1; then
     CC=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n 1 | tr -d ' ')
-    if [ "$CC" = "7.5" ]; then
-        DEFAULT_CC="7.5"
-        DEFAULT_SM="75"
-    fi
+    case "$CC" in
+        7.5)
+            DEFAULT_CC="7.5"
+            DEFAULT_SM="75"
+            ;;
+        8.6)
+            DEFAULT_CC="8.6"
+            DEFAULT_SM="86"
+            ;;
+        "")
+            echo "dlssg: warning: could not detect GPU compute capability; defaulting to 8.6 / 86" >&2
+            ;;
+        *)
+            echo "dlssg: warning: detected GPU compute capability $CC is unsupported (only Turing 7.5 and Ampere 8.6 are supported)" >&2
+            ;;
+    esac
 fi
 
 export NVCUDA_LITE_CC="${NVCUDA_LITE_CC:-$DEFAULT_CC}"

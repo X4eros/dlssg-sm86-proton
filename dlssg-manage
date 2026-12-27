@@ -2,8 +2,8 @@
 """Symlink or unlink dlssg_for_sm86 files into an installed Steam game.
 
 Usage:
-  dlssg-manage [link] [--copy-ini] [path]
-  dlssg-manage unlink [--all] [path]
+  dlssg-manage [link] [--copy-ini] [--all] [-y|--yes] [path]
+  dlssg-manage unlink [--all] [-y|--yes] [path]
   dlssg-manage status|list [--prune]
   dlssg-manage prune
   dlssg-manage doctor|check
@@ -15,6 +15,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 HOME = os.path.expanduser("~")
 DATA_DIR = os.path.join(
@@ -115,7 +116,7 @@ def has_dlssg(gamedir):
     return False
 
 
-def list_games(libs):
+def list_games(libs, require_dlssg=True):
     games = []
     seen = set()
     for lib in libs:
@@ -140,7 +141,7 @@ def list_games(libs):
                 continue
             name = name_m.group(1) if name_m else str(appid)
             gamedir = os.path.join(sa, "common", inst_m.group(1))
-            if os.path.isdir(gamedir) and has_dlssg(gamedir):
+            if os.path.isdir(gamedir) and (not require_dlssg or has_dlssg(gamedir)):
                 seen.add(appid)
                 games.append((appid, name, gamedir))
     games.sort(key=lambda g: g[1].lower())
@@ -151,12 +152,8 @@ def prompt_custom_game():
     raw = input("\nEnter game directory or executable path: ").strip()
     if not raw:
         die("Cancelled.")
-    custom = os.path.expanduser(raw)
-    if os.path.isfile(custom):
-        return None, os.path.basename(custom), os.path.dirname(custom)
-    if os.path.isdir(custom):
-        return None, os.path.basename(os.path.normpath(custom)), custom
-    die(f"Path does not exist: {custom}")
+    name, target_dir = resolve_direct_path(raw)
+    return None, name, target_dir
 
 
 def pick_game(games):
@@ -261,7 +258,9 @@ def pick_target_dir(gamedir):
     die(f"Path does not exist: {custom}")
 
 
-def confirm(prompt):
+def confirm(prompt, assume_yes=False):
+    if assume_yes:
+        return True
     ans = input(f"{prompt} [y/N]: ").strip().lower()
     return ans in ("y", "yes")
 
@@ -279,8 +278,17 @@ def load_linked():
 
 def save_linked(entries):
     os.makedirs(DATA_DIR, exist_ok=True)
-    with open(LINKED_DB, "w", encoding="utf-8") as f:
-        json.dump(entries, f, indent=2)
+    fd, tmp_path = tempfile.mkstemp(dir=DATA_DIR, prefix=".linked.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(entries, f, indent=2)
+        os.replace(tmp_path, LINKED_DB)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 def record_linked(name, target_dir):
@@ -327,7 +335,17 @@ def pick_linked_game(entries):
     return chosen.get("name", "Unknown"), chosen.get("dir", "")
 
 
-def do_link(target_dir, name, copy_ini=False):
+def find_managed_symlinks(target_dir):
+    data_real = os.path.realpath(DATA_DIR) + os.sep
+    found = []
+    for item in ITEMS:
+        dst = os.path.join(target_dir, item)
+        if os.path.islink(dst) and os.path.realpath(dst).startswith(data_real):
+            found.append(dst)
+    return found
+
+
+def do_link(target_dir, name, copy_ini=False, assume_yes=False):
     for item in ITEMS:
         src = os.path.join(DATA_DIR, item)
         if not os.path.exists(src):
@@ -339,7 +357,7 @@ def do_link(target_dir, name, copy_ini=False):
         mode = "copy" if (copy_ini and item == "dlssg_sm86.ini") else "link"
         print(f"  {cyan('→')} {item} {dim(f'({mode}) -> {os.path.join(DATA_DIR, item)}')}")
 
-    if not confirm("\nProceed?"):
+    if not confirm("\nProceed?", assume_yes=assume_yes):
         print(yellow("Cancelled."))
         return
 
@@ -369,14 +387,8 @@ def do_link(target_dir, name, copy_ini=False):
     record_linked(name, target_dir)
 
 
-def do_unlink(target_dir):
-    to_remove = []
-    for item in ITEMS:
-        dst = os.path.join(target_dir, item)
-        if os.path.islink(dst):
-            target = os.path.realpath(dst)
-            if target.startswith(os.path.realpath(DATA_DIR) + os.sep):
-                to_remove.append(dst)
+def do_unlink(target_dir, assume_yes=False):
+    to_remove = find_managed_symlinks(target_dir)
 
     if not to_remove:
         print(f"\n{yellow('No dlssg-sm86-proton symlinks found in')} {target_dir}")
@@ -388,7 +400,7 @@ def do_unlink(target_dir):
     for dst in to_remove:
         print(f"  {red('−')} {os.path.basename(dst)}")
 
-    if not confirm("\nProceed?"):
+    if not confirm("\nProceed?", assume_yes=assume_yes):
         print(yellow("Cancelled."))
         return
 
@@ -405,22 +417,20 @@ def do_status(prune=False):
     if not entries:
         print(dim("No tracked linked games."))
         return
-    data_real = os.path.realpath(DATA_DIR) + os.sep
     kept = []
     pruned = 0
     for e in entries:
         name = e.get("name", "Unknown")
         target_dir = e.get("dir", "")
-        linked_count = 0
-        for item in ITEMS:
-            dst = os.path.join(target_dir, item)
-            if os.path.islink(dst) and os.path.realpath(dst).startswith(data_real):
-                linked_count += 1
+        linked_count = len(find_managed_symlinks(target_dir))
+        ini_dst = os.path.join(target_dir, "dlssg_sm86.ini")
+        copied_ini = os.path.exists(ini_dst) and not os.path.islink(ini_dst)
         if linked_count == len(ITEMS):
             badge = green("✓ ok")
             kept.append(e)
         elif linked_count > 0:
-            badge = yellow(f"! partial ({linked_count}/{len(ITEMS)})")
+            note = "copied ini" if copied_ini and linked_count == len(ITEMS) - 1 else f"{linked_count}/{len(ITEMS)}"
+            badge = yellow(f"! partial ({note})")
             kept.append(e)
         else:
             badge = red("✗ missing")
@@ -434,20 +444,48 @@ def do_status(prune=False):
         print(f"\n{green('✓')} pruned {pruned} missing entr{'y' if pruned == 1 else 'ies'}.")
 
 
+def find_stale_proton_backups():
+    root = steam_root()
+    if not root:
+        return []
+    stale = []
+    for lib in steam_libraries(root):
+        common = os.path.join(lib, "steamapps/common")
+        if not os.path.isdir(common):
+            continue
+        for entry in os.listdir(common):
+            wine_lib = os.path.join(common, entry, "files/lib/wine")
+            if not os.path.isdir(wine_lib):
+                continue
+            for rel in (
+                "x86_64-windows/nvcuda.dll.proton-stub",
+                "nvapi/x86_64-windows/nvapi64.dll.proton-orig",
+            ):
+                bak = os.path.join(wine_lib, rel)
+                if os.path.exists(bak):
+                    stale.append(bak)
+    return stale
+
+
 def do_doctor():
     header("dlssg-sm86-proton doctor")
     ok = True
     for fname in ("nvcuda.dll", "nvapi64.dll", "dbghelp.dll", "dlssg_sm86.ini", "dlssg_sm86"):
         p = os.path.join(DATA_DIR, fname)
-        if os.path.exists(p):
-            print(f"  {green('✓')} {fname} {dim(p)}")
-        else:
+        if not os.path.exists(p):
             print(f"  {red('✗')} missing: {p}")
             ok = False
+        elif fname == "dlssg_sm86" and os.path.isdir(p) and not os.listdir(p):
+            print(f"  {yellow('!')} empty directory: {p}")
+        else:
+            print(f"  {green('✓')} {fname} {dim(p)}")
 
     dlssg_bin = shutil.which("dlssg")
-    if dlssg_bin:
+    if dlssg_bin and os.access(dlssg_bin, os.X_OK):
         print(f"  {green('✓')} dlssg on PATH {dim(dlssg_bin)}")
+    elif dlssg_bin:
+        print(f"  {red('✗')} dlssg is not executable: {dlssg_bin}")
+        ok = False
     else:
         print(f"  {red('✗')} dlssg not found on PATH")
         ok = False
@@ -460,21 +498,23 @@ def do_doctor():
             stderr=subprocess.DEVNULL,
         )
         cc = proc.stdout.strip().splitlines()[0].strip() if proc.stdout.strip() else "unknown"
-        print(f"  {green('✓')} GPU compute capability: {cc}")
+        if cc in ("7.5", "8.6"):
+            arch = "Turing" if cc == "7.5" else "Ampere"
+            print(f"  {green('✓')} GPU compute capability: {cc} ({arch})")
+        else:
+            print(f"  {red('✗')} GPU compute capability: {cc} (unsupported; only Turing 7.5 and Ampere 8.6 work)")
+            ok = False
     else:
         print(f"  {yellow('!')} nvidia-smi not found (defaults to 8.6 / 86)")
 
+    stale_baks = find_stale_proton_backups()
+    if stale_baks:
+        print(f"  {yellow('!')} {len(stale_baks)} stale Proton backup(s) found (run: dlssg --restore <proton>)")
+        for bak in stale_baks:
+            print(f"      {dim(bak)}")
+
     entries = load_linked()
-    data_real = os.path.realpath(DATA_DIR) + os.sep
-    stale = 0
-    for e in entries:
-        target_dir = e.get("dir", "")
-        if not any(
-            os.path.islink(os.path.join(target_dir, item))
-            and os.path.realpath(os.path.join(target_dir, item)).startswith(data_real)
-            for item in ITEMS
-        ):
-            stale += 1
+    stale = sum(1 for e in entries if not find_managed_symlinks(e.get("dir", "")))
     if stale:
         print(f"  {yellow('!')} {stale} stale entr{'y' if stale == 1 else 'ies'} in linked.json (run: dlssg-manage prune)")
     else:
@@ -503,7 +543,7 @@ def resolve_direct_path(raw):
     die(f"Path does not exist: {custom}")
 
 
-def do_unlink_all():
+def do_unlink_all(assume_yes=False):
     entries = load_linked()
     if not entries:
         print(dim("\nNo tracked linked games."))
@@ -511,17 +551,14 @@ def do_unlink_all():
     header("Unlink all tracked games")
     for e in entries:
         print(f"  {red('−')} {bold(e.get('name', 'Unknown'))} {dim(e.get('dir', ''))}")
-    if not confirm("\nProceed?"):
+    if not confirm("\nProceed?", assume_yes=assume_yes):
         print(yellow("Cancelled."))
         return
-    data_real = os.path.realpath(DATA_DIR) + os.sep
     print()
     for e in entries:
         target_dir = e.get("dir", "")
-        for item in ITEMS:
-            dst = os.path.join(target_dir, item)
-            if os.path.islink(dst) and os.path.realpath(dst).startswith(data_real):
-                os.unlink(dst)
+        for dst in find_managed_symlinks(target_dir):
+            os.unlink(dst)
         print(f"  {green('✓')} unlinked: {e.get('name', 'Unknown')} {dim(target_dir)}")
     save_linked([])
 
@@ -542,10 +579,16 @@ def main():
         prune = True
         args.remove("--prune")
 
-    unlink_all = False
+    all_flag = False
     if "--all" in args:
-        unlink_all = True
+        all_flag = True
         args.remove("--all")
+
+    assume_yes = False
+    for flag in ("-y", "--yes"):
+        if flag in args:
+            assume_yes = True
+            args.remove(flag)
 
     action = args[0] if args else "link"
     if action in ("status", "list"):
@@ -564,16 +607,16 @@ def main():
         print(__doc__.strip())
         sys.exit(1)
 
-    if action == "unlink" and unlink_all:
-        do_unlink_all()
+    if action == "unlink" and all_flag:
+        do_unlink_all(assume_yes=assume_yes)
         return
 
     if len(args) > 1:
         name, target_dir = resolve_direct_path(args[1])
         if action == "link":
-            do_link(target_dir, name, copy_ini=copy_ini)
+            do_link(target_dir, name, copy_ini=copy_ini, assume_yes=assume_yes)
         else:
-            do_unlink(target_dir)
+            do_unlink(target_dir, assume_yes=assume_yes)
         return
 
     if action == "unlink":
@@ -582,11 +625,11 @@ def main():
             name, target_dir = pick_linked_game(linked)
             if target_dir:
                 print(f"Selected: {name}")
-                do_unlink(target_dir)
+                do_unlink(target_dir, assume_yes=assume_yes)
                 return
 
     root = steam_root()
-    games = list_games(steam_libraries(root)) if root else []
+    games = list_games(steam_libraries(root), require_dlssg=not all_flag) if root else []
     if not games:
         print("No installed Steam games with nvngx_dlssg.dll found.")
         _, name, gamedir = prompt_custom_game()
@@ -596,9 +639,9 @@ def main():
     target_dir = pick_target_dir(gamedir)
 
     if action == "link":
-        do_link(target_dir, name, copy_ini=copy_ini)
+        do_link(target_dir, name, copy_ini=copy_ini, assume_yes=assume_yes)
     else:
-        do_unlink(target_dir)
+        do_unlink(target_dir, assume_yes=assume_yes)
 
 
 if __name__ == "__main__":

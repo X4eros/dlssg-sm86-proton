@@ -11,8 +11,8 @@ A lightweight Steam/Proton wrapper toolkit to enable DLSS Frame Generation on Am
 
 ```sh
 ./setup.sh install
-./setup.sh upgrade     # re-fetch pinned DLLs (keeps dlssg_sm86.ini)
-./setup.sh uninstall
+./setup.sh upgrade                    # re-fetch pinned DLLs (keeps dlssg_sm86.ini)
+./setup.sh uninstall [--keep-config]  # unlinks tracked games, then removes files
 ```
 
 Installs `dlssg` and `dlssg-manage` to `~/.local/bin` (or `$XDG_BIN_HOME`) and downloads pinned upstream releases into `${XDG_DATA_HOME:-$HOME/.local/share}/dlssg-sm86-proton` without overwriting existing files (including `dlssg_sm86.ini`).
@@ -22,13 +22,13 @@ Installs `dlssg` and `dlssg-manage` to `~/.local/bin` (or `$XDG_BIN_HOME`) and d
 ### 1. Manage game files
 
 ```sh
-dlssg-manage                          # interactive link (includes manual path)
-dlssg-manage link [--copy-ini] <path> # link directly without picker
-dlssg-manage unlink [--all] [path]    # unlink (shows tracked games first)
-dlssg-manage status [--prune]         # show tracked games (alias: list)
-dlssg-manage prune                    # remove missing entries from tracking
-dlssg-manage doctor                   # verify setup, PATH, GPU, and links (alias: check)
-dlssg-manage edit                     # edit default dlssg_sm86.ini in $EDITOR
+dlssg-manage                                       # interactive link (includes manual path)
+dlssg-manage link [--copy-ini] [--all] [-y] <path> # link directly (--all lists non-DLSSG games)
+dlssg-manage unlink [--all] [-y] [path]            # unlink (shows tracked games first)
+dlssg-manage status [--prune]                      # show tracked games (alias: list)
+dlssg-manage prune                                 # remove missing entries from tracking
+dlssg-manage doctor                                # verify setup, PATH, GPU, backups, and links
+dlssg-manage edit                                  # edit default dlssg_sm86.ini in $EDITOR
 ```
 
 ### 2. Steam launch options
@@ -37,7 +37,7 @@ dlssg-manage edit                     # edit default dlssg_sm86.ini in $EDITOR
 dlssg %command%
 ```
 
-When launched, `dlssg` auto-detects Turing (`7.5`) vs Ampere (`8.6`) via `nvidia-smi` (existing `NVCUDA_LITE_CC` / `DXVK_NVAPI_CUBIN_RETARGET_SM` take precedence), appends `dbghelp=n,b` to `WINEDLLOVERRIDES`, and temporarily swaps `nvcuda.dll` / `nvapi64.dll` in Proton and the prefix, restoring originals on exit.
+When launched, `dlssg` auto-detects Turing (`7.5`) vs Ampere (`8.6`) via `nvidia-smi` (warns on unsupported GPUs; existing `NVCUDA_LITE_CC` / `DXVK_NVAPI_CUBIN_RETARGET_SM` take precedence), appends `dbghelp=n,b` to `WINEDLLOVERRIDES`, and temporarily swaps `nvcuda.dll` / `nvapi64.dll` in Proton and the prefix under a per-Proton lock, restoring originals on exit.
 
 ### Non-Steam use
 
